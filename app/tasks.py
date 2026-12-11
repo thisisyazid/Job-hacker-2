@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import itertools
+import json
 import logging
 import queue
 import threading
@@ -17,7 +18,7 @@ import time
 from . import ai
 
 log = logging.getLogger("jobhacker")
-KINDS = {"resume": "Tailored resume", "cover_letter": "Cover letter"}
+KINDS = {"resume": "Tailored resume", "cover_letter": "Cover letter", "fit": "Fit check"}
 KEEP = 50  # finished tasks kept for the status bar
 
 _q: queue.Queue[int] = queue.Queue()
@@ -40,6 +41,11 @@ def submit(user_id: int, job, kind: str, persona_id: int | None, instructions: s
     """Queue a document. Raises nothing: everything that can fail fast was checked by the caller."""
     global _worker
     with _lock:
+        if kind == "fit":  # pressing the button again while one is waiting or running must not pile up
+            for t in _tasks.values():
+                if t["user_id"] == user_id and t["job_id"] == job.id and t["kind"] == "fit" \
+                        and t["status"] in ("queued", "running"):
+                    return _public(t)
         tid = next(_ids)
         _tasks[tid] = {
             "id": tid, "user_id": user_id, "job_id": job.id, "title": job.title or "", "company": job.company or "",
@@ -102,7 +108,7 @@ def _work() -> None:
 
 
 def _make(t: dict) -> int:
-    from .db import Document, Job, Persona, SessionLocal
+    from .db import Document, Job, Persona, SessionLocal, User
     with SessionLocal() as db:
         job = db.get(Job, t["job_id"])
         if not job:
@@ -110,10 +116,20 @@ def _make(t: dict) -> int:
         q = db.query(Persona).filter(Persona.user_id == t["user_id"])
         p = (q.filter(Persona.id == t["_persona_id"]).first() if t["_persona_id"] else None) \
             or q.filter(Persona.is_default.is_(True)).first() or q.order_by(Persona.id).first()
-        if not p or not p.resume_text.strip():
+        if t["kind"] != "fit" and (not p or not p.resume_text.strip()):
             raise ai.AIError("Add your base resume in Settings first.")
         ai.use_claude_model(t["_claude_model"])
         ai.use_local_model(t["_local_model"])
+        if t["kind"] == "fit":
+            if not (job.description or "").strip():
+                raise ai.AIError("Add the job description first, so there's something to compare against.")
+            result = ai.fit(p.resume_text if p else "", (db.get(User, t["user_id"]).preferences or ""), job, engine=t["_engine"])
+            result["engine"] = ai.label(t["_engine"])
+            job.fit_score = result["score"]
+            job.fit_json = json.dumps(result)
+            db.commit()
+            log.info("saved fit check for job %s by %s (background): %s/10", job.id, result["engine"], result["score"])
+            return None
         fn = ai.tailor_resume if t["kind"] == "resume" else ai.cover_letter
         text = fn(p.resume_text, job, t["_instructions"], engine=t["_engine"])
         d = Document(job_id=job.id, kind=t["kind"], content=text, persona_name=p.name, engine=ai.label(t["_engine"]))

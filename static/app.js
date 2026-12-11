@@ -672,6 +672,7 @@ async function pollTasks() {
     if (t.status === "done") {
       toast(`${what} is ready.`);
       refreshJobDocs(t);
+      if (t.kind === "fit") { state.jobs = null; }
       const j = (state.jobs || []).find((x) => x.id === t.job_id);
       if (j && t.kind === "resume") { j.has_resume = true; if (document.getElementById("jobs")) drawRows(); }
     }
@@ -681,6 +682,10 @@ async function pollTasks() {
   if (r.active) taskTimer = setTimeout(pollTasks, 4000);
 }
 async function refreshJobDocs(t) {
+  if (t.kind === "fit" && location.hash === `#/job/${t.job_id}` && document.getElementById("fit")) {
+    try { const fresh = await api(`/jobs/${t.job_id}`); if (docJob && docJob.id === t.job_id) docJob.fit = fresh.fit; drawFit(fresh); } catch { /* shown on next visit */ }
+    return;
+  }
   if (location.hash !== `#/job/${t.job_id}` || !document.getElementById("docs")) return;
   try {
     const fresh = await api(`/jobs/${t.job_id}`);
@@ -725,7 +730,7 @@ function drawTasks() {
     const mine = active.filter((t) => t.job_id === docJob.id);
     pend.innerHTML = mine.map((t) => html`<p class="doc-pending"><span class="spinner" aria-hidden="true"></span>
       ${t.status === "running" ? `${t.label} being made on the server by ${t.engine}` : `${t.label} waiting its turn on the server`} ·
-      <span class="tk-clock" data-from="${t.started_at || t.queued_at}">${elapsed(t)}</span>. You can leave this page; it appears here when it's ready.</p>`).join("");
+      <span class="tk-clock" data-from="${t.started_at || t.queued_at}">${elapsed(t)}</span>. You can leave this page; ${t.kind === "fit" ? "the score shows in the Fit section" : "it appears here"} when it's ready.</p>`).join("");
   }
   // keep the clocks moving between polls
   clearInterval(taskTick);
@@ -2064,13 +2069,14 @@ function drawFit(j) {
   }
   bindEnginePickers(box);
   document.getElementById("dofit").addEventListener("click", async (e) => {
-    const done = busy(e.currentTarget, "Checking");
+    const done = busy(e.currentTarget, "Starting");
     try {
-      const nj = await withAI({ title: "Checking your fit", detail: (w) => `${w} is comparing the job with your resume and what you're looking for.`, typical: { claude: "10–30 seconds", local: "30–90 seconds" } },
-        (engine) => api(`/jobs/${j.id}/fit`, { method: "POST", json: { engine } }));
-      state.jobs = null;
-      drawFit(nj);
-    } catch (err) { toast(err.message, "error"); done(); }
+      // checked on the server: the page doesn't have to stay open
+      const r = await api(`/jobs/${j.id}/fit`, { method: "POST", json: { engine: currentEngine(), background: true } });
+      trackTask(r.task);
+      toast(`Fit check started with ${r.task.engine}. It shows here when ready.`);
+    } catch (err) { toast(err.message, "error"); }
+    done();
   });
 }
 

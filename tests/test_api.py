@@ -900,3 +900,33 @@ def test_local_model_choice_and_openai_compatible_servers(c, monkeypatch):
     assert c.patch("/api/nightly", json={"local_model": "qwen3:8b"}).json()["settings"]["local_model"] == "qwen3:8b"
     c.patch("/api/nightly", json={"local_model": ""})
     c.put("/api/local-model", json={"url": "", "model": "", "kind": ""})
+
+
+def test_fit_check_can_run_in_the_background(c, monkeypatch):
+    import time as _t
+    from app import ai
+    monkeypatch.setattr(ai, "available", lambda e: e == "claude")
+    gate = {"go": False}
+    def slow(*a, **k):
+        while not gate["go"]:
+            _t.sleep(0.02)
+        return {"score": 7, "verdict": "Decent", "strengths": ["a"], "gaps": ["b"], "keywords": ["k"]}
+    monkeypatch.setattr(ai, "fit", slow)
+    c.post("/api/personas", json={"name": "Main", "resume_text": "My resume"})
+    j = c.post("/api/jobs", json={"title": "Fit bg role", "description": "Desc"}).json()
+    r = c.post(f"/api/jobs/{j['id']}/fit", json={"background": True})
+    assert r.status_code == 202
+    task = r.json()["task"]
+    assert task["kind"] == "fit" and task["label"] == "Fit check"
+    # pressing the button again while it's waiting or running doesn't queue a second one
+    again = c.post(f"/api/jobs/{j['id']}/fit", json={"background": True}).json()["task"]
+    assert again["id"] == task["id"]
+    gate["go"] = True
+    for _ in range(200):
+        t = next(x for x in c.get("/api/tasks").json()["tasks"] if x["id"] == task["id"])
+        if t["status"] in ("done", "failed"):
+            break
+        _t.sleep(0.02)
+    assert t["status"] == "done", t
+    full = c.get(f"/api/jobs/{j['id']}").json()
+    assert full["fit_score"] == 7 and full["fit"]["verdict"] == "Decent"

@@ -253,6 +253,9 @@ def _ask_claude(system: str, user: str, max_tokens: int) -> str:
             log.info("server-side fallback not accepted for %s; sending without it", model)
             resp = _get_client().messages.create(**args)
     except Exception as e:  # network, auth, rate limit…
+        if e.__class__.__name__ == "AuthenticationError":
+            raise AIError("Claude rejected the API key. Check ANTHROPIC_API_KEY in the .env file on the Mac mini "
+                          "(no spaces or quotes around it), then restart the app. Use the Local model meanwhile.") from e
         raise AIError(f"Claude request failed: {e.__class__.__name__}: {e}") from e
     stop = getattr(resp, "stop_reason", None)
     usage = getattr(resp, "usage", None)

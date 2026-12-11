@@ -238,6 +238,7 @@ class GenIn(BaseModel):
 
 class EngineIn(BaseModel):
     engine: Optional[str] = None
+    background: bool = False  # check on the server and return straight away (see GET /api/tasks)
 
 
 class NightlyIn(BaseModel):
@@ -938,6 +939,8 @@ def check_fit(job_id: int, body: Optional[EngineIn] = None, user: User = Depends
         raise HTTPException(400, "Add the job description first, so there's something to compare against.")
     p = default_persona(db, user)
     eng = _engine_or_400(body.engine if body else None)
+    if body and body.background:
+        return JSONResponse({"task": tasks.submit(user.id, j, "fit", p.id if p else None, "", eng)}, status_code=202)
     try:
         result = ai.fit(p.resume_text if p else "", user.preferences, j, engine=eng)
     except ai.AIError as e:
