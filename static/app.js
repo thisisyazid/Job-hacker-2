@@ -727,10 +727,17 @@ function drawTasks() {
   // note on the job's own page
   const pend = document.getElementById("doc-pending");
   if (pend && docJob) {
-    const mine = active.filter((t) => t.job_id === docJob.id);
+    const mine = active.filter((t) => t.job_id === docJob.id && t.kind !== "fit");
     pend.innerHTML = mine.map((t) => html`<p class="doc-pending"><span class="spinner" aria-hidden="true"></span>
       ${t.status === "running" ? `${t.label} being made on the server by ${t.engine}` : `${t.label} waiting its turn on the server`} ·
-      <span class="tk-clock" data-from="${t.started_at || t.queued_at}">${elapsed(t)}</span>. You can leave this page; ${t.kind === "fit" ? "the score shows in the Fit section" : "it appears here"} when it's ready.</p>`).join("");
+      <span class="tk-clock" data-from="${t.started_at || t.queued_at}">${elapsed(t)}</span>. You can leave this page; it appears here when it's ready.</p>`).join("");
+  }
+  // same note inside the Fit section
+  const fp = document.getElementById("fit-pending");
+  if (fp && docJob) {
+    fp.innerHTML = active.filter((t) => t.job_id === docJob.id && t.kind === "fit").map((t) => html`<p class="doc-pending"><span class="spinner" aria-hidden="true"></span>
+      ${t.status === "running" ? `Fit check being made on the server by ${t.engine}` : "Fit check waiting its turn on the server"} ·
+      <span class="tk-clock" data-from="${t.started_at || t.queued_at}">${elapsed(t)}</span>. You can leave this page; the score appears here when it's ready.</p>`).join("");
   }
   // keep the clocks moving between polls
   clearInterval(taskTick);
@@ -748,7 +755,7 @@ function serverNotice(title, detail, typical) {
     <div class="aiwait-card">
       <svg class="donut" viewBox="0 0 80 80" aria-hidden="true"><circle class="donut-track" cx="40" cy="40" r="32"/><circle class="donut-arc" cx="40" cy="40" r="32"/></svg>
       <h2>${title}</h2>
-      <p class="aiwait-detail">${detail} It keeps going if you leave this page, ${typical}. Progress shows on the job list, and it appears on this job when it's ready.</p>
+      <p class="aiwait-detail">${detail} It keeps going if you leave this page, ${typical}. Progress shows on the job list, and the result appears on this job when it's ready.</p>
       <button class="btn btn-primary" type="button">Keep using Job Hacker <span class="sn-count">(5)</span></button>
     </div>`;
   document.body.append(el);
@@ -2053,7 +2060,7 @@ function drawFit(j) {
   const box = document.getElementById("fit");
   const f = j.fit;
   if (!f) {
-    box.innerHTML = html`<div class="panel"><p>Get a 1 to 10 score against your resume and what you're looking for, with strengths, gaps and keywords to use.</p>${raw(enginePicker())}<button class="btn btn-primary" id="dofit">Check my fit</button></div>`;
+    box.innerHTML = html`<div class="panel"><p>Get a 1 to 10 score against your resume and what you're looking for, with strengths, gaps and keywords to use.</p>${raw(enginePicker())}<button class="btn btn-primary" id="dofit">Check my fit</button><div id="fit-pending"></div></div>`;
   } else {
     box.innerHTML = html`
       <div class="panel fitbox">
@@ -2065,16 +2072,19 @@ function drawFit(j) {
         </div>
         ${f.keywords?.length ? raw(html`<div class="kw" aria-label="Keywords to mirror">${f.keywords.map((k) => raw(html`<span>${k}</span>`))}</div>`) : ""}
         <div class="fit-again">${raw(enginePicker())}</div>
+        <div id="fit-pending"></div>
       </div>`;
   }
   bindEnginePickers(box);
+  drawTasks();
   document.getElementById("dofit").addEventListener("click", async (e) => {
     const done = busy(e.currentTarget, "Starting");
     try {
       // checked on the server: the page doesn't have to stay open
       const r = await api(`/jobs/${j.id}/fit`, { method: "POST", json: { engine: currentEngine(), background: true } });
       trackTask(r.task);
-      toast(`Fit check started with ${r.task.engine}. It shows here when ready.`);
+      serverNotice("Checking your fit", `${r.task.engine} is comparing ${j.title}${j.company ? ` at ${j.company}` : ""} with your resume on the server.`,
+        currentEngine() === "local" ? "usually 1–4 minutes" : "usually under a minute");
     } catch (err) { toast(err.message, "error"); }
     done();
   });
