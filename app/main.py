@@ -601,15 +601,12 @@ def job_from_url(body: UrlIn, user: User = Depends(current_user), db: Session = 
     return {"status": "added", "url": url, "method": method, "job": job_out(j, full=False)}
 
 
-@app.post("/api/jobs/{job_id}/refresh")
-def refresh_job(job_id: int, body: Optional[EngineIn] = None, user: User = Depends(current_user),
-                db: Session = Depends(get_db)):
-    """Re-read a saved job's link and fill only the fields that are empty.
-    Never overwrites anything already there. Always 200: status updated | unchanged | failed."""
-    j = own_job(job_id, user, db)
+def refill(db: Session, j: Job, want: str | None) -> dict:
+    """Re-read a saved job's link and fill only the fields that are empty. Never overwrites
+    anything already there. want = engine name, or "none" for no AI even as a last resort.
+    Returns status updated | unchanged | failed (used by the one-job endpoint and the background batch)."""
     if not j.url:
         return {"status": "failed", "reason": "This job has no link to read."}
-    want = body.engine if body else None  # "none" = don't use AI even as a last resort
     try:
         draft, method = fetch_job(j.url, engine=_engine_or_none(want), allow_ai=want != "none")
     except ScrapeError as e:
@@ -631,6 +628,32 @@ def refresh_job(job_id: int, body: Optional[EngineIn] = None, user: User = Depen
         db.refresh(j)
     return {"status": "updated" if filled else "unchanged", "filled": filled, "method": method,
             "job": job_out(j, full=False)}
+
+
+@app.post("/api/jobs/{job_id}/refresh")
+def refresh_job(job_id: int, body: Optional[EngineIn] = None, user: User = Depends(current_user),
+                db: Session = Depends(get_db)):
+    """Fill a saved job's empty fields from its link. Always 200: status updated | unchanged | failed."""
+    j = own_job(job_id, user, db)
+    return refill(db, j, body.engine if body else None)
+
+
+class FillIn(BaseModel):
+    ids: list[int]
+    engine: Optional[str] = None  # claude | local | none (no AI)
+
+
+@app.post("/api/fill")
+def fill_in_background(body: FillIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Fill in many jobs on the server, one after another, so the browser can be closed (see GET /api/tasks)."""
+    busy_ids = tasks.fill_ids_active(user.id)
+    jobs = [j for j in db.query(Job).filter(Job.user_id == user.id, Job.id.in_(body.ids)).all()
+            if j.url and j.id not in busy_ids]
+    if not jobs:
+        raise HTTPException(400, "Nothing to fill in: those jobs have no link, or are already being filled in.")
+    want = body.engine if body.engine == "none" else (_engine_or_400(body.engine) if body.engine else None)
+    jobs.sort(key=lambda j: body.ids.index(j.id))
+    return JSONResponse({"task": tasks.submit_fill(user.id, [j.id for j in jobs], want)}, status_code=202)
 
 
 @app.post("/api/jobs/{job_id}/easy-apply")

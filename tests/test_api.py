@@ -930,3 +930,30 @@ def test_fit_check_can_run_in_the_background(c, monkeypatch):
     assert t["status"] == "done", t
     full = c.get(f"/api/jobs/{j['id']}").json()
     assert full["fit_score"] == 7 and full["fit"]["verdict"] == "Decent"
+
+
+def test_fill_in_many_jobs_in_the_background(c, monkeypatch):
+    import time as _t
+    from app import main
+    a = c.post("/api/jobs", json={"title": "Fill A", "url": "https://example.com/jobs/a"}).json()
+    b = c.post("/api/jobs", json={"title": "Fill B", "url": "https://example.com/jobs/b"}).json()
+    nolink = c.post("/api/jobs", json={"title": "No link"}).json()
+    def fake(db, j, want):
+        if j.title == "Fill B":
+            return {"status": "failed", "reason": "nope"}
+        j.description = "Read from the posting"
+        db.commit()
+        return {"status": "updated", "filled": ["description"], "method": "page"}
+    monkeypatch.setattr(main, "refill", fake)
+    assert c.post("/api/fill", json={"ids": [nolink["id"]], "engine": "none"}).status_code == 400
+    r = c.post("/api/fill", json={"ids": [a["id"], b["id"], nolink["id"]], "engine": "none"})
+    assert r.status_code == 202
+    task = r.json()["task"]
+    assert task["kind"] == "fill" and task["total"] == 2
+    for _ in range(300):
+        t = next(x for x in c.get("/api/tasks").json()["tasks"] if x["id"] == task["id"])
+        if t["status"] in ("done", "failed"):
+            break
+        _t.sleep(0.05)
+    assert t["status"] == "done" and (t["updated"], t["failed"], t["done"]) == (1, 1, 2), t
+    assert c.get(f"/api/jobs/{a['id']}").json()["description"] == "Read from the posting"

@@ -405,42 +405,21 @@ async function fillJob(id) {
   return null;
 }
 
-// Fill in several jobs one after another, with one question about AI up front,
-// a progress card with a Stop button, and a summary at the end. Returns the updated jobs.
+// Fill in several jobs on the server (see app/tasks.py), with one question about AI up front.
+// The page can be closed: progress shows in the top bar and on the job list, and the jobs
+// update themselves when it's finished. Returns [] because nothing is ready yet.
 async function fillJobs(ids, intro = "") {
   if (!ids.length) return [];
   const eng = await askFillEngine(ids.length, intro);
   if (!eng) return [];
-  const who = eng === "local" ? "your local model" : "Claude";
-  const stop = aiWait(`Filling in ${ids.length} job${ids.length === 1 ? "" : "s"}`, "Starting…",
-    eng === "local" ? "up to a few minutes each" : "5–30 seconds each", eng === "none" ? "the job site" : who, 100000);
-  const card = document.querySelector(".aiwait-card");
-  const detail = card?.querySelector(".aiwait-detail");
-  let stopped = false;
-  card?.insertAdjacentHTML("beforeend", '<div class="row" style="justify-content:center;margin-top:14px"><button class="btn btn-s" id="fill-stop">Stop after this job</button></div>');
-  card?.querySelector("#fill-stop")?.addEventListener("click", (e) => { stopped = true; e.target.disabled = true; e.target.textContent = "Stopping…"; });
-  const updated = [];
-  let nothing = 0, failed = 0, done = 0, ai = 0;
-  for (const id of ids) {
-    if (stopped) break;
-    const j = state.jobs?.find((x) => x.id === id);
-    if (detail) detail.textContent = `${done + 1} of ${ids.length}: ${j ? [j.title, j.company].filter(Boolean).join(", ") : ""}`;
-    try {
-      const r = await api(`/jobs/${id}/refresh`, { method: "POST", json: { engine: eng } });
-      if (r.status === "updated") { updated.push(r.job); if (/AI/.test(r.method || "")) ai++; }
-      else if (r.status === "unchanged") nothing++;
-      else failed++;
-    } catch { failed++; }
-    done++;
-    if (done < ids.length && !stopped) await new Promise((res) => setTimeout(res, 600));  // be gentle with job sites
-  }
-  stop();
-  const parts = [`Filled in ${updated.length} of ${done} job${done === 1 ? "" : "s"}${ai ? ` (${ai} with ${who})` : ""}`];
-  if (nothing) parts.push(`${nothing} had nothing new`);
-  if (failed) parts.push(`${failed} couldn't be read`);
-  if (stopped && done < ids.length) parts.push(`stopped with ${ids.length - done} left`);
-  toast(parts.join(", ") + (nothing || failed ? ". Details are in today's log (Settings → Log files)." : "."), failed && !updated.length ? "error" : "");
-  return updated;
+  try {
+    const r = await api("/fill", { json: { ids, engine: eng } });
+    trackTask(r.task);
+    serverNotice(`Filling in ${r.task.total} job${r.task.total === 1 ? "" : "s"}`,
+      `${eng === "none" ? "Job sites are" : r.task.engine + " is"} reading the postings on the server, one after another.`,
+      eng === "local" ? "a few minutes each at worst" : "usually a few seconds each");
+  } catch (e) { toast(e.message, "error"); }
+  return [];
 }
 
 // ---------- AI engine choice (Claude or the local Ollama model) ----------
@@ -669,6 +648,13 @@ async function pollTasks() {
     const was = before.get(t.id);
     if (!was || !["queued", "running"].includes(was) || taskActive(t)) continue;
     const what = `${t.label} for ${t.title}${t.company ? ` at ${t.company}` : ""}`;
+    if (t.kind === "fill") {
+      state.jobs = null;
+      if (document.getElementById("jobs")) renderList(true);
+      if (t.status === "done") toast(`Filled in ${t.updated} of ${t.done} job${t.done === 1 ? "" : "s"}${t.unchanged ? `, ${t.unchanged} had nothing new` : ""}${t.failed ? `, ${t.failed} couldn't be read` : ""}${t.stopping ? ". Stopped early" : ""}.`, t.updated || !t.failed ? "" : "error");
+      else toast(`Fill-in stopped: ${t.error}`, "error");
+      continue;
+    }
     if (t.status === "done") {
       toast(`${what} is ready.`);
       refreshJobDocs(t);
@@ -706,7 +692,7 @@ function drawTasks() {
   if (pill) {
     pill.hidden = !active.length;
     pill.querySelector("span:last-child").textContent = `${active.length} in progress`;
-    pill.title = running ? `${running.label} for ${running.title}: ${elapsed(running)}` : "Documents waiting on the server";
+    pill.title = running?.kind === "fill" ? `Filling in jobs: ${running.done} of ${running.total}` : running ? `${running.label} for ${running.title}: ${elapsed(running)}` : "Documents waiting on the server";
   }
   // bar on the job list
   const bar = document.getElementById("task-bar");
@@ -714,9 +700,9 @@ function drawTasks() {
     const recent = tasksNow.filter((t) => !taskActive(t) && t.status !== "cancelled" && Date.now() - new Date(t.finished_at).getTime() < 15 * 60000).slice(0, 3);
     bar.hidden = !active.length && !recent.length;
     bar.innerHTML = html`
-      ${running ? raw(html`<p class="tk-now"><span class="spinner" aria-hidden="true"></span><span><strong>Making on the server:</strong> ${running.label} for <a href="#/job/${running.job_id}">${running.title}</a>${running.company ? ` at ${running.company}` : ""} · ${running.engine} · <span class="tk-clock" data-from="${running.started_at}">${elapsed(running)}</span></span></p>`) : ""}
-      ${active.filter((t) => t.status === "queued").map((t) => raw(html`<p class="tk-wait">Waiting: ${t.label} for <a href="#/job/${t.job_id}">${t.title}</a> <button class="linkbtn" type="button" data-cancel-task="${t.id}">Cancel</button></p>`))}
-      ${recent.map((t) => raw(t.status === "done"
+      ${running?.kind === "fill" ? raw(html`<p class="tk-now"><span class="spinner" aria-hidden="true"></span><span><strong>Filling in on the server:</strong> ${running.done} of ${running.total} jobs${running.current ? ` · ${running.current}` : ""} · ${running.engine} · <span class="tk-clock" data-from="${running.started_at}">${elapsed(running)}</span> <button class="linkbtn" type="button" data-cancel-task="${running.id}">${running.stopping ? "Stopping…" : "Stop after this job"}</button></span></p>`) : running ? raw(html`<p class="tk-now"><span class="spinner" aria-hidden="true"></span><span><strong>Making on the server:</strong> ${running.label} for <a href="#/job/${running.job_id}">${running.title}</a>${running.company ? ` at ${running.company}` : ""} · ${running.engine} · <span class="tk-clock" data-from="${running.started_at}">${elapsed(running)}</span></span></p>`) : ""}
+      ${active.filter((t) => t.status === "queued").map((t) => raw(t.kind === "fill" ? html`<p class="tk-wait">Waiting: fill in ${t.title} <button class="linkbtn" type="button" data-cancel-task="${t.id}">Cancel</button></p>` : html`<p class="tk-wait">Waiting: ${t.label} for <a href="#/job/${t.job_id}">${t.title}</a> <button class="linkbtn" type="button" data-cancel-task="${t.id}">Cancel</button></p>`))}
+      ${recent.filter((t) => t.kind !== "fill").map((t) => raw(t.status === "done"
         ? html`<p class="tk-done">✓ Ready: ${t.label} for <a href="#/job/${t.job_id}">${t.title}</a>${t.company ? ` at ${t.company}` : ""}</p>`
         : html`<p class="tk-fail">Couldn't make the ${t.label.toLowerCase()} for <a href="#/job/${t.job_id}">${t.title}</a>: ${t.error}</p>`))}`;
     bar.querySelectorAll("[data-cancel-task]").forEach((b) => b.addEventListener("click", async () => {
@@ -1722,13 +1708,7 @@ async function renderBulk(body) {
     });
   });
 
-  document.getElementById("fill-go")?.addEventListener("click", (e) => {
-    runBatch({
-      items: missing, out: document.getElementById("fill-out"), btn: e.currentTarget, verb: "Filling in",
-      label: (j) => [j.title, j.company].filter(Boolean).join(", "),
-      call: (j) => api(`/jobs/${j.id}/refresh`, { method: "POST", json: { engine: currentEngine() } }).then((r) => ({ ...r, job: r.job || j, url: j.url })),
-    });
-  });
+  document.getElementById("fill-go")?.addEventListener("click", () => fillJobs(missing.map((j) => j.id)));
 
   document.getElementById("bulk-dead")?.addEventListener("click", async () => {
     if (await removeDeadJobs(state.jobs.filter((j) => looksLikeUrl(j.title)).length)) renderBulk(body);

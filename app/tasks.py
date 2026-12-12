@@ -18,7 +18,7 @@ import time
 from . import ai
 
 log = logging.getLogger("jobhacker")
-KINDS = {"resume": "Tailored resume", "cover_letter": "Cover letter", "fit": "Fit check"}
+KINDS = {"resume": "Tailored resume", "cover_letter": "Cover letter", "fit": "Fit check", "fill": "Fill in missing details"}
 KEEP = 50  # finished tasks kept for the status bar
 
 _q: queue.Queue[int] = queue.Queue()
@@ -63,6 +63,62 @@ def submit(user_id: int, job, kind: str, persona_id: int | None, instructions: s
     return _public(_tasks[tid])
 
 
+def fill_ids_active(user_id: int) -> set[int]:
+    """Job ids already waiting in, or being worked on by, a fill-in batch."""
+    with _lock:
+        return {i for t in _tasks.values() if t["user_id"] == user_id and t["kind"] == "fill"
+                and t["status"] in ("queued", "running") for i in t["_ids_todo"]}
+
+
+def submit_fill(user_id: int, job_ids: list[int], want: str | None) -> dict:
+    """Queue a batch that reads many saved jobs' links and fills in what's missing."""
+    global _worker
+    with _lock:
+        tid = next(_ids)
+        _tasks[tid] = {
+            "id": tid, "user_id": user_id, "job_id": 0, "title": f"{len(job_ids)} job{'' if len(job_ids) == 1 else 's'}",
+            "company": "", "kind": "fill", "label": KINDS["fill"],
+            "engine": "No AI" if want == "none" else ai.label(want) if want else "Free reading", "status": "queued",
+            "error": "", "document_id": None, "queued_at": time.time(), "started_at": None, "finished_at": None,
+            "total": len(job_ids), "done": 0, "updated": 0, "unchanged": 0, "failed": 0, "current": "", "stopping": False,
+            "_ids_todo": list(job_ids), "_want": want, "_persona_id": None, "_instructions": "", "_engine": want,
+            "_claude_model": ai.claude_model(), "_local_model": ai.local_model(),
+        }
+        _prune()
+        if _worker is None or not _worker.is_alive():
+            _worker = threading.Thread(target=_work, name="documents", daemon=True)
+            _worker.start()
+    _q.put(tid)
+    log.info("queued fill-in of %d jobs by %s: task %s", len(job_ids), _tasks[tid]["engine"], tid)
+    return _public(_tasks[tid])
+
+
+def _fill(t: dict) -> None:
+    from .db import Job, SessionLocal
+    from .main import refill
+    ai.use_claude_model(t["_claude_model"])
+    ai.use_local_model(t["_local_model"])
+    for n, jid in enumerate(t["_ids_todo"]):
+        if t["stopping"]:
+            break
+        with SessionLocal() as db:
+            j = db.get(Job, jid)
+            if not j or j.user_id != t["user_id"]:
+                t["failed"] += 1
+                t["done"] += 1
+                continue
+            t["current"] = ", ".join(x for x in (j.title, j.company) if x)[:120]
+            try:
+                r = refill(db, j, t["_want"])
+            except Exception as e:  # one bad job must not stop the batch
+                log.exception("fill in job %s failed", jid)
+                r = {"status": "failed", "reason": str(e)}
+        t["updated" if r["status"] == "updated" else "unchanged" if r["status"] == "unchanged" else "failed"] += 1
+        t["done"] += 1
+        time.sleep(0.6)  # be gentle with job sites
+    t["current"] = ""
+
+
 def _prune() -> None:
     done = [t for t in _tasks.values() if t["status"] in ("done", "failed", "cancelled")]
     for t in sorted(done, key=lambda x: x["finished_at"] or 0)[:-KEEP]:
@@ -76,9 +132,12 @@ def list_for(user_id: int) -> list[dict]:
 
 
 def cancel(user_id: int, tid: int) -> bool:
-    """Cancel a task that hasn't started yet."""
+    """Cancel a task that hasn't started yet; a running fill-in batch stops after its current job."""
     with _lock:
         t = _tasks.get(tid)
+        if t and t["user_id"] == user_id and t["kind"] == "fill" and t["status"] == "running":
+            t["stopping"] = True
+            return True
         if not t or t["user_id"] != user_id or t["status"] != "queued":
             return False
         t.update(status="cancelled", finished_at=time.time())
@@ -95,7 +154,11 @@ def _work() -> None:
                 continue
             t.update(status="running", started_at=time.time())
         try:
-            t["document_id"] = _make(t)
+            if t["kind"] == "fill":
+                _fill(t)
+                t["document_id"] = None
+            else:
+                t["document_id"] = _make(t)
             t["status"] = "done"
         except Exception as e:  # never let one task stop the worker
             t["status"] = "failed"
@@ -103,6 +166,10 @@ def _work() -> None:
             if not isinstance(e, ai.AIError):
                 log.exception("background %s for job %s failed", t["kind"], t["job_id"])
         t["finished_at"] = time.time()
+        if t["kind"] == "fill":
+            log.info("fill-in task %s: %d updated, %d unchanged, %d failed of %d%s in %ds", tid, t["updated"], t["unchanged"],
+                     t["failed"], t["total"], " (stopped)" if t["stopping"] else "", t["finished_at"] - t["started_at"])
+            continue
         log.info("task %s (%s for job %s): %s in %ds", tid, t["kind"], t["job_id"],
                  "done" if t["status"] == "done" else "failed: " + t["error"], t["finished_at"] - t["started_at"])
 
